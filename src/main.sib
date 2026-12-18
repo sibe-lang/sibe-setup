@@ -68,6 +68,87 @@ func addUnixPath(homeDir: string) {
     appendUnixProfile(os.joinPath(homeDir, ".zshrc"), exportLine)
 }
 
+func stripLeadingV(rawTag: string) string {
+    if bytes.strStartsWith(rawTag, "v") && bytes.strLen(rawTag) > 1 {
+        b := bytes.newBytes()
+        let i: usize = 1
+        while i < bytes.strLen(rawTag) {
+            b.push(bytes.strByteAt(rawTag, i))
+            i = i + 1
+        }
+        return b.toString()
+    }
+    rawTag
+}
+
+func fetchLatestTag(curlCmd: string, repo: string) ?string {
+    apiArgs := list.newStrList()
+    apiArgs.push("-sSL")
+    apiArgs.push("-H")
+    apiArgs.push("User-Agent: sibe-setup")
+    apiUrl := bytes.strConcat("https://api.github.com/repos/", bytes.strConcat(repo, "/releases/latest"))
+    apiArgs.push(apiUrl)
+    apiRes := os.exec(curlCmd, apiArgs)
+    if apiRes.exitCode != 0 || bytes.strLen(apiRes.stdout) == 0 {
+        return null
+    }
+
+    jp := json.parse(apiRes.stdout)
+    if !jp.ok {
+        return null
+    }
+    jp.value.getStr("tag_name")
+}
+
+func installReleaseBinary(curlCmd: string, repo: string, rawTag: string, assetPrefix: string, destName: string, osName: string, archName: string, binDir: string) bool {
+    ext := if os.isWindows() : ".exe" ? ""
+    assetName := bytes.strConcat(assetPrefix, bytes.strConcat("-", bytes.strConcat(osName, bytes.strConcat("-", bytes.strConcat(archName, ext)))))
+    dlUrl := bytes.strConcat("https://github.com/", bytes.strConcat(repo, bytes.strConcat("/releases/download/", bytes.strConcat(rawTag, bytes.strConcat("/", assetName)))))
+    cleanVer := stripLeadingV(rawTag)
+
+    tmpDir := os.makeTempDir("sibe-setup-")
+    if bytes.strLen(tmpDir) == 0 {
+        println("error: failed to create temporary directory")
+        return false
+    }
+    tmpBin := os.joinPath(tmpDir, assetName)
+
+    println("Downloading {} ({})...", assetName, cleanVer)
+    dlArgs := list.newStrList()
+    dlArgs.push("-fSL")
+    dlArgs.push("-o")
+    dlArgs.push(tmpBin)
+    dlArgs.push(dlUrl)
+    dlRes := os.exec(curlCmd, dlArgs)
+    if dlRes.exitCode != 0 || !io.fileExists(tmpBin) {
+        println("error: failed to download {}", dlUrl)
+        _ := os.removeDirAll(tmpDir)
+        return false
+    }
+    chk := io.readFile(tmpBin)
+    if !chk.ok || bytes.strLen(chk.text) == 0 {
+        println("error: downloaded binary is empty or unreadable")
+        _ := os.removeDirAll(tmpDir)
+        return false
+    }
+
+    destBin := os.joinPath(binDir, destName)
+    println("Installing to {}...", destBin)
+    if !io.copyFile(tmpBin, destBin) {
+        println("error: failed to install {}", destBin)
+        _ := os.removeDirAll(tmpDir)
+        return false
+    }
+    _ := os.removeDirAll(tmpDir)
+    if !os.isWindows() {
+        chmodArgs := list.newStrList()
+        chmodArgs.push("+x")
+        chmodArgs.push(destBin)
+        _ := os.exec("chmod", chmodArgs)
+    }
+    true
+}
+
 func main() {
     osName := normalizeOs()
     archName := normalizeArch()
@@ -88,94 +169,33 @@ func main() {
     }
 
     curlCmd := if os.isWindows() : "curl.exe" ? "curl"
-    apiArgs := list.newStrList()
-    apiArgs.push("-sSL")
-    apiArgs.push("-H")
-    apiArgs.push("User-Agent: sibe-setup")
-    apiArgs.push("https://api.github.com/repos/sibe-lang/sibe/releases/latest")
-    apiRes := os.exec(curlCmd, apiArgs)
-    if apiRes.exitCode != 0 || bytes.strLen(apiRes.stdout) == 0 {
-        println("error: failed to query GitHub Releases")
-        os.exit(1)
-        return
-    }
-
-    jp := json.parse(apiRes.stdout)
-    if !jp.ok {
-        println("error: failed to parse release metadata")
-        os.exit(1)
-        return
-    }
-    tagOpt := jp.value.getStr("tag_name")
+    tagOpt := fetchLatestTag(curlCmd, "sibe-lang/sibe")
     if tagOpt == null {
-        println("error: no published release found at sibe-lang/sibe")
+        println("error: failed to query latest release for sibe-lang/sibe")
         os.exit(1)
         return
     }
     let rawTag: string = tagOpt
-    let cleanVer: string = rawTag
-    if bytes.strStartsWith(rawTag, "v") {
-        cleanVer = bytes.strTrimLeft(rawTag)
-        // strip leading 'v' using slice via bytes
-        if bytes.strLen(rawTag) > 1 {
-            b := bytes.newBytes()
-            let i: usize = 1
-            while i < bytes.strLen(rawTag) {
-                b.push(bytes.strByteAt(rawTag, i))
-                i = i + 1
-            }
-            cleanVer = b.toString()
-        }
-    }
-
-    ext := if os.isWindows() : ".exe" ? ""
-    assetName := bytes.strConcat("sibe-", bytes.strConcat(osName, bytes.strConcat("-", bytes.strConcat(archName, ext))))
-    dlUrl := bytes.strConcat("https://github.com/sibe-lang/sibe/releases/download/", bytes.strConcat(rawTag, bytes.strConcat("/", assetName)))
-
-    tmpDir := os.makeTempDir("sibe-setup-")
-    if bytes.strLen(tmpDir) == 0 {
-        println("error: failed to create temporary directory")
-        os.exit(1)
-        return
-    }
-    tmpBin := os.joinPath(tmpDir, assetName)
-
-    println("Downloading {} ({})...", assetName, cleanVer)
-    dlArgs := list.newStrList()
-    dlArgs.push("-fSL")
-    dlArgs.push("-o")
-    dlArgs.push(tmpBin)
-    dlArgs.push(dlUrl)
-    dlRes := os.exec(curlCmd, dlArgs)
-    if dlRes.exitCode != 0 || !io.fileExists(tmpBin) {
-        println("error: failed to download {}", dlUrl)
-        _ := os.removeDirAll(tmpDir)
-        os.exit(1)
-        return
-    }
-    chk := io.readFile(tmpBin)
-    if !chk.ok || bytes.strLen(chk.text) == 0 {
-        println("error: downloaded binary is empty or unreadable")
-        _ := os.removeDirAll(tmpDir)
-        os.exit(1)
-        return
-    }
+    cleanVer := stripLeadingV(rawTag)
 
     binName := if os.isWindows() : "sibe.exe" ? "sibe"
-    destBin := os.joinPath(binDir, binName)
-    println("Installing to {}...", destBin)
-    if !io.copyFile(tmpBin, destBin) {
-        println("error: failed to install {}", destBin)
-        _ := os.removeDirAll(tmpDir)
+    if !installReleaseBinary(curlCmd, "sibe-lang/sibe", rawTag, "sibe", binName, osName, archName, binDir) {
         os.exit(1)
         return
     }
-    _ := os.removeDirAll(tmpDir)
-    if !os.isWindows() {
-        chmodArgs := list.newStrList()
-        chmodArgs.push("+x")
-        chmodArgs.push(destBin)
-        _ := os.exec("chmod", chmodArgs)
+
+    lsInstalled := false
+    lsTagOpt := fetchLatestTag(curlCmd, "sibe-lang/whisker-ls")
+    if lsTagOpt == null {
+        println("warning: failed to query latest release for sibe-lang/whisker-ls; skipping whisker-ls")
+    } else {
+        let lsTag: string = lsTagOpt
+        lsBinName := if os.isWindows() : "whisker-ls.exe" ? "whisker-ls"
+        if installReleaseBinary(curlCmd, "sibe-lang/whisker-ls", lsTag, "whisker-ls", lsBinName, osName, archName, binDir) {
+            lsInstalled = true
+        } else {
+            println("warning: failed to install whisker-ls; continuing with sibe only")
+        }
     }
 
     if os.isWindows() {
@@ -185,13 +205,21 @@ func main() {
             println("warning: please add {} to PATH manually.", binDir)
         }
         println("")
-        println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        if lsInstalled {
+            println("Sibe {} and whisker-ls installed. Open a new terminal and run:", cleanVer)
+        } else {
+            println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        }
         println("  sibe.exe version")
     } else {
         addUnixPath(homeDir)
         println("Updated shell profile PATH with {}.", binDir)
         println("")
-        println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        if lsInstalled {
+            println("Sibe {} and whisker-ls installed. Open a new terminal and run:", cleanVer)
+        } else {
+            println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        }
         println("  sibe version")
     }
 }
