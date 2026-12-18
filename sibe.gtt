@@ -1,7 +1,7 @@
 @app
 name: sibe-setup
 description: Standalone installer for The Sibe Programming Language
-version: 0.1.0
+version: 0.1.1
 syntax: 2026
 entry: src/main.sib
 authors: Aaron
