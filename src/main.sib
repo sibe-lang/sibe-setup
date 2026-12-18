@@ -1,0 +1,197 @@
+import {
+    std/bytes
+    std/io
+    std/json
+    std/list
+    std/os
+}
+
+func normalizeOs() string {
+    raw := __target_os()
+    if raw == "darwin" { return "macos" }
+    raw
+}
+
+func normalizeArch() string {
+    raw := __target_arch()
+    if raw == "amd64" || raw == "x86_64" { return "x86_64" }
+    if raw == "arm64" || raw == "aarch64" { return "aarch64" }
+    raw
+}
+
+func registerWindowsInstall(homeDir: string, binDir: string, ver: string) bool {
+    sibeRoot := os.joinPath(homeDir, ".sibe")
+    psArgs := list.newStrList()
+    psArgs.push("-NoProfile")
+    psArgs.push("-Command")
+
+    let script: string = bytes.strConcat("$d = '", bytes.strConcat(binDir, "'; "))
+    script = bytes.strConcat(script, bytes.strConcat("$root = '", bytes.strConcat(sibeRoot, "'; ")))
+    script = bytes.strConcat(script, bytes.strConcat("$ver = '", bytes.strConcat(ver, "'; ")))
+    script = bytes.strConcat(script, "$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); if (-not $cur) { $cur = '' }; ")
+    script = bytes.strConcat(script, "$parts = $cur -split ';' | Where-Object { $_ -ne '' }; ")
+    script = bytes.strConcat(script, "if ($parts -notcontains $d) { $next = if ($cur.TrimEnd(';') -ne '') { $cur.TrimEnd(';') + ';' + $d } else { $d }; [Environment]::SetEnvironmentVariable('Path', $next, 'User') }; ")
+    script = bytes.strConcat(script, "$reg = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sibe'; ")
+    script = bytes.strConcat(script, "New-Item -Path $reg -Force | Out-Null; ")
+    script = bytes.strConcat(script, "Set-ItemProperty -Path $reg -Name 'DisplayName' -Value 'The Sibe Programming Language'; ")
+    script = bytes.strConcat(script, "Set-ItemProperty -Path $reg -Name 'DisplayVersion' -Value $ver; ")
+    script = bytes.strConcat(script, "Set-ItemProperty -Path $reg -Name 'Publisher' -Value 'Sibe'; ")
+    script = bytes.strConcat(script, "Set-ItemProperty -Path $reg -Name 'InstallLocation' -Value $root; ")
+    script = bytes.strConcat(script, "Set-ItemProperty -Path $reg -Name 'UninstallString' -Value ('\"' + $d + '\\sibe.exe\" uninstall --yes'); ")
+    script = bytes.strConcat(script, "New-ItemProperty -Path $reg -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null; ")
+    script = bytes.strConcat(script, "New-ItemProperty -Path $reg -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null; ")
+    script = bytes.strConcat(script, "Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'; ")
+    script = bytes.strConcat(script, "$r = [UIntPtr]::Zero; [Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r) | Out-Null")
+
+    psArgs.push(script)
+    res := os.exec("powershell.exe", psArgs)
+    res.exitCode == 0
+}
+
+func appendUnixProfile(profilePath: string, line: string) {
+    if io.fileExists(profilePath) {
+        r := io.readFile(profilePath)
+        if r.ok && (bytes.strContains(r.text, "# sibe-path") || bytes.strContains(r.text, ".sibe/bin")) {
+            return
+        }
+        updated := if r.ok : bytes.strConcat(r.text, bytes.strConcat("\n", bytes.strConcat(line, "\n"))) ?: bytes.strConcat(line, "\n")
+        _ := io.writeFile(profilePath, updated)
+    } else {
+        _ := io.writeFile(profilePath, bytes.strConcat(line, "\n"))
+    }
+}
+
+func addUnixPath(homeDir: string) {
+    exportLine := "export PATH=\"$HOME/.sibe/bin:$PATH\" # sibe-path"
+    appendUnixProfile(os.joinPath(homeDir, ".profile"), exportLine)
+    appendUnixProfile(os.joinPath(homeDir, ".bashrc"), exportLine)
+    appendUnixProfile(os.joinPath(homeDir, ".zshrc"), exportLine)
+}
+
+func main() {
+    osName := normalizeOs()
+    archName := normalizeArch()
+    println("Installing Sibe ({}-{})...", osName, archName)
+
+    homeOpt := if os.isWindows() : os.getenv("USERPROFILE") ?: os.getenv("HOME")
+    if homeOpt == null {
+        println("error: could not determine home directory")
+        os.exit(1)
+        return
+    }
+    let homeDir: string = homeOpt
+    binDir := os.joinPath(os.joinPath(homeDir, ".sibe"), "bin")
+    if !os.makeDirAll(binDir) {
+        println("error: failed to create {}", binDir)
+        os.exit(1)
+        return
+    }
+
+    curlCmd := if os.isWindows() : "curl.exe" ?: "curl"
+    apiArgs := list.newStrList()
+    apiArgs.push("-sSL")
+    apiArgs.push("-H")
+    apiArgs.push("User-Agent: sibe-setup")
+    apiArgs.push("https://api.github.com/repos/sibe-lang/sibe/releases/latest")
+    apiRes := os.exec(curlCmd, apiArgs)
+    if apiRes.exitCode != 0 || bytes.strLen(apiRes.stdout) == 0 {
+        println("error: failed to query GitHub Releases")
+        os.exit(1)
+        return
+    }
+
+    jp := json.parse(apiRes.stdout)
+    if !jp.ok {
+        println("error: failed to parse release metadata")
+        os.exit(1)
+        return
+    }
+    tagOpt := jp.value.getStr("tag_name")
+    if tagOpt == null {
+        println("error: no published release found at sibe-lang/sibe")
+        os.exit(1)
+        return
+    }
+    let rawTag: string = tagOpt
+    let cleanVer: string = rawTag
+    if bytes.strStartsWith(rawTag, "v") {
+        cleanVer = bytes.strTrimLeft(rawTag)
+        // strip leading 'v' using slice via bytes
+        if bytes.strLen(rawTag) > 1 {
+            b := bytes.newBytes()
+            let i: usize = 1
+            while i < bytes.strLen(rawTag) {
+                b.push(bytes.strByteAt(rawTag, i))
+                i = i + 1
+            }
+            cleanVer = b.toString()
+        }
+    }
+
+    ext := if os.isWindows() : ".exe" ?: ""
+    assetName := bytes.strConcat("sibe-", bytes.strConcat(osName, bytes.strConcat("-", bytes.strConcat(archName, ext))))
+    dlUrl := bytes.strConcat("https://github.com/sibe-lang/sibe/releases/download/", bytes.strConcat(rawTag, bytes.strConcat("/", assetName)))
+
+    tmpDir := os.makeTempDir("sibe-setup-")
+    if bytes.strLen(tmpDir) == 0 {
+        println("error: failed to create temporary directory")
+        os.exit(1)
+        return
+    }
+    tmpBin := os.joinPath(tmpDir, assetName)
+
+    println("Downloading {} ({})...", assetName, cleanVer)
+    dlArgs := list.newStrList()
+    dlArgs.push("-fSL")
+    dlArgs.push("-o")
+    dlArgs.push(tmpBin)
+    dlArgs.push(dlUrl)
+    dlRes := os.exec(curlCmd, dlArgs)
+    if dlRes.exitCode != 0 || !io.fileExists(tmpBin) {
+        println("error: failed to download {}", dlUrl)
+        _ := os.removeDirAll(tmpDir)
+        os.exit(1)
+        return
+    }
+    chk := io.readFile(tmpBin)
+    if !chk.ok || bytes.strLen(chk.text) == 0 {
+        println("error: downloaded binary is empty or unreadable")
+        _ := os.removeDirAll(tmpDir)
+        os.exit(1)
+        return
+    }
+
+    binName := if os.isWindows() : "sibe.exe" ?: "sibe"
+    destBin := os.joinPath(binDir, binName)
+    println("Installing to {}...", destBin)
+    if !io.copyFile(tmpBin, destBin) {
+        println("error: failed to install {}", destBin)
+        _ := os.removeDirAll(tmpDir)
+        os.exit(1)
+        return
+    }
+    _ := os.removeDirAll(tmpDir)
+    if !os.isWindows() {
+        chmodArgs := list.newStrList()
+        chmodArgs.push("+x")
+        chmodArgs.push(destBin)
+        _ := os.exec("chmod", chmodArgs)
+    }
+
+    if os.isWindows() {
+        if registerWindowsInstall(homeDir, binDir, cleanVer) {
+            println("Added {} to user PATH and registered Sibe in Installed Apps.", binDir)
+        } else {
+            println("warning: please add {} to PATH manually.", binDir)
+        }
+        println("")
+        println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        println("  sibe.exe version")
+    } else {
+        addUnixPath(homeDir)
+        println("Updated shell profile PATH with {}.", binDir)
+        println("")
+        println("Sibe {} installed. Open a new terminal and run:", cleanVer)
+        println("  sibe version")
+    }
+}
